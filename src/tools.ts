@@ -306,6 +306,8 @@ export async function executeSingleTool(
   // 关卡 4：双路超时信号并联 + 执行 + 超长输出存根卸载
   const ctrl = new AbortController();
   const timeoutMs = tool.timeoutMs ?? 20_000;
+  // 这行代码执行时，调用setTimeout()计时器立即开始倒计时。
+  // 一旦超时自动ctrl.abort() 抛异常进入catch
   const timer = setTimeout(() => ctrl.abort(new Error(`Tool timeout after ${timeoutMs}ms`)), timeoutMs);
   const signal = AbortSignal.any([baseCtx.outerSignal, ctrl.signal]);
 

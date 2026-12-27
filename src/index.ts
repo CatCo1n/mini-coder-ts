@@ -89,6 +89,7 @@ async function degradeGracefully(
       ],
       { temperature: 0 }, // 故意不传 tools，物理断绝继续调工具的可能
     );
+    // 和发 sse_event(...) 帧一样
     emit?.({ type: "answer", text: res.text, partial: true });
     return res.text;
   } catch {

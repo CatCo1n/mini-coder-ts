@@ -4,7 +4,15 @@
 import type { z } from "zod";
 
 /** OpenAI / Gemini 兼容协议的原始工具调用结构（保留 extra_content 以兼容 Gemini 3+ thought_signature） */
-// 官方的原始格式
+// 定义工具的时候参数那里写path: z.string().min(1).describe("文件相对路径")
+// 这样一来调用zodToJsonSchema会自动在发给模型前帮你把这些翻译成"description" "type" "minLength"...这些字段json
+// AgentTool是工具本体,在llm.ts里调用模型前,会先把AgentTool里的name,desc,和schema(转成json)提取出来发给模型
+// RawToolCall是模型吐出来的官方字段,参数 arguments 还是纯字符串 '{"path":"a.ts"}')
+// 接着用ToolCall把RawToolCall里的字段处理提取,把json变成JS 对象,用于后续的工具调用
+// 在我之前项目里,每个工具输入都结构化为了schema对象,这里没有那么做,这里定义工具的时候
+// 会把每个工具构造成一个AgentTool,这时候直接往schema字段传入类似于path: z.string().min(1).describe("文件相对路径")
+// 然后每个对象有一个run()回调方法,里面就是工具逻辑
+// 本质还是之前的那个 obj(...str(...)),返回校验器对象放入schema字段里
 export interface RawToolCall {
   id: string;
   type: "function";
@@ -69,7 +77,7 @@ export interface ToolContext {
 export interface AgentTool<I = any> {
   name: string;
   description: string;
-  schema: z.ZodType<I>;
+  schema: z.ZodType<I>; // 就是schema校验器 .json和.validate
   /** 纯只读工具允许 Promise.allSettled 并发齐发；非只读工具排队串行 */
   readOnly: boolean;
   /** 高危操作（如执行任意终端命令）在运行前必须请求人类 y/n 审批 */

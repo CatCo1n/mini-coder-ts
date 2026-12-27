@@ -5,6 +5,7 @@ import "dotenv/config";
 import { fetch as undiciFetch, ProxyAgent, type Dispatcher } from "undici";
 import { zodToJsonSchema } from "zod-to-json-schema";
 import type { AgentTool, ChatMessage, LLMReply, RawToolCall, StopReason, ToolCall } from "./types.ts";
+import {Budget} from "./guards.ts";
 
 const RETRYABLE_STATUS = new Set([408, 409, 429, 500, 502, 503, 504]);
 
@@ -29,7 +30,34 @@ const backoffMs = (attempt: number, baseMs = 800, capMs = 25_000): number =>
 
 /** 清理 JSON Schema 顶层冗余元字段，保证 Gemini / OpenAI / DeepSeek 全平台严格兼容 */
 function toCleanToolSchema(tool: AgentTool) {
+  // 这个就是schema.json
   const raw = zodToJsonSchema(tool.schema, { target: "openApi3" }) as Record<string, unknown>;
+  // delete 对象.属性：意思是从对象里把某个键值对彻底删掉
+  // zodToJsonSchema(...) 默认生成的对象最顶上会多带一行协议版本号属性 "$schema"：
+  // {
+  //   "$schema": "http://json-schema.org/draft-07/schema#",
+  //   "type": "object",
+  //   "properties": {
+  //     "path": {
+  //       "type": "string",
+  //       "minLength": 1,
+  //       "description": "文件相对路径，例如 'playground/cart.ts'"
+  //     },
+  //     "startLine": {
+  //       "type": "integer",
+  //       "minimum": 1,
+  //       "description": "起始行号（从 1 开始，默认 1）"
+  //     },
+  //     "endLine": {
+  //       "type": "integer",
+  //       "minimum": 1,
+  //       "description": "结束行号（默认读到文件末尾，建议单次不超过 200 行）"
+  //     }
+  //   },
+  //   "required": ["path"], 「必填参数名单」
+  //   "additionalProperties": false
+  // }
+  // 这里删了是因为谷歌 Gemini 的接口对工具 Schema 字段检查极严 它只认 type / properties / required
   delete raw.$schema;
   return {
     type: "function",
@@ -48,7 +76,17 @@ function getProxyDispatcher(): Dispatcher | undefined {
   if (!cachedDispatcher) cachedDispatcher = new ProxyAgent(proxyUrl);
   return cachedDispatcher;
 }
-
+// 这个signal可以把它理解为监听器,一个signal由一个ctrl触发器管理,只是有两只手可能会去按它的 abort() 按钮,可能是超时信号,也可能是用户手动取消信号
+// ctrl就是 Budget 里的那个 this.ctrl
+// Budget定义在guards,里面有一个字段是ctrl:AbortController()
+// 我们在三处调用abort() 函数触发信号
+// 1. 整场任务总时间耗尽时（自动按）
+// 2. 用户中途发来 cancel 取消指令时（手动按）
+// 3. 某一个工具单步卡死超时时（只掐这一个工具）
+// 怎么用?
+// Budget里有get signal():... 也就是this.ctrl.signal;
+// 我们把这个signal放入undiciFetch函数里,这个函数是用来网络请求用的,一旦我们在别处调用this.ctrl.abort(),就会触发signal,本机的 fetch 就直接把本地网络连接掐断
+// 我们这里在处理单个工具的时候,会单独给这个工具定一个 20~25 秒 的小闹钟，超时自动按这个工具自己的 ctrl.abort()(new了一个AbortController)
 export interface CallLLMOptions {
   tools?: AgentTool[];
   temperature?: number;
