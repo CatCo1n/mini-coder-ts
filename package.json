@@ -1,0 +1,26 @@
+{
+  "name": "mini-coder-ts",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "零框架原生 TypeScript Coding Agent Loop（含五区上下文装配、大输出存根卸载、防死循环/预算护栏、路径沙箱与 HITL 审批）",
+  "engines": {
+    "node": ">=22.6.0"
+  },
+  "scripts": {
+    "start": "node src/index.ts",
+    "demo": "node src/index.ts --demo",
+    "check": "tsc --noEmit",
+    "test:playground": "node --test playground/cart.test.ts"
+  },
+  "dependencies": {
+    "dotenv": "^16.4.7",
+    "undici": "^7.2.0",
+    "zod": "^3.24.2",
+    "zod-to-json-schema": "^3.24.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.5",
+    "typescript": "^5.7.3"
+  }
+}
