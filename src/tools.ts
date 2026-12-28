@@ -219,13 +219,15 @@ export const ALL_TOOLS: AgentTool[] = [
 const DANGEROUS_CMD_REGEX = /\b(rm\s+-rf|del\s+\/[fsq]|format\s+|shutdown|reboot|git\s+push\s+--force)\b/i;
 
 /** 作用域免审账本（对应 c19 GrantStore：支持用户在会话中授权某类安全工具免重复弹窗） */
+// 用来记录当前 Session 允许使用哪些工具。
+// 没有针对操作,文件路径的授权
 export class SessionGrantStore {
   private allowedTools = new Set<string>();
   grantForSession(toolName: string): void {
     this.allowedTools.add(toolName);
   }
   has(toolName: string): boolean {
-    return this.allowedTools.has(toolName);
+    return this.allowedTools.has(toolName);// 不是递归,是set的查询方法
   }
 }
 
@@ -307,7 +309,7 @@ export async function executeSingleTool(
   const ctrl = new AbortController();
   const timeoutMs = tool.timeoutMs ?? 20_000;
   // 这行代码执行时，调用setTimeout()计时器立即开始倒计时。
-  // 一旦超时自动ctrl.abort() 抛异常进入catch
+  // 一旦超时自动ctrl.abort() 抛异常进入catch,检查是不是因为超时才抛异常的
   const timer = setTimeout(() => ctrl.abort(new Error(`Tool timeout after ${timeoutMs}ms`)), timeoutMs);
   const signal = AbortSignal.any([baseCtx.outerSignal, ctrl.signal]);
 
@@ -334,6 +336,7 @@ export async function executeSingleTool(
     if (baseCtx.outerSignal.aborted) throw baseCtx.outerSignal.reason;
     return makeErr(`ERROR: ${call.name} 执行异常: ${(err as Error).message}`);
   } finally {
+    // 这里是为了防止工具成功调用,但是计时器还在跑,触发abort()
     clearTimeout(timer);
   }
 }

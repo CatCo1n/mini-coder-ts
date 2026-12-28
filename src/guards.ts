@@ -21,7 +21,7 @@ export const estimateMessagesTokens = (messages: ChatMessage[]): number =>
  * 1. Budget 预算与总超时控制器（对应 c04 Budget）
  * ================================================================== */
 export type StopCause = "steps" | "tokens" | "time" | "cancelled";
-
+// 这个 Budget 不只是统计 Agent 消耗了多少 Token、执行了多少步，它还负责控制整个任务的执行预算和生命周期。
 export class Budget {
   readonly usage: Usage = { input: 0, output: 0 };
   steps = 0;
@@ -33,6 +33,7 @@ export class Budget {
 
   constructor(limits: Limits) {
     this.limits = { ...limits };
+    // wallClockMs:任务允许占用的最大实际时间
     this.deadline = Date.now() + limits.wallClockMs;
     this.timer = setTimeout(() => this.ctrl.abort(new Error("Task wall-clock deadline exceeded")), limits.wallClockMs);
   }
@@ -224,6 +225,7 @@ export class MessageQueue<T> {
   private buffer: T[] = [];
 
   enqueue(item: T): void {
+    // 它只是往数组里添加元素，不需要等待消费者。
     this.buffer.push(item);
   }
 

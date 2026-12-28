@@ -8,7 +8,7 @@ import type { z } from "zod";
 // 这样一来调用zodToJsonSchema会自动在发给模型前帮你把这些翻译成"description" "type" "minLength"...这些字段json
 // AgentTool是工具本体,在llm.ts里调用模型前,会先把AgentTool里的name,desc,和schema(转成json)提取出来发给模型
 // RawToolCall是模型吐出来的官方字段,参数 arguments 还是纯字符串 '{"path":"a.ts"}')
-// 接着用ToolCall把RawToolCall里的字段处理提取,把json变成JS 对象,用于后续的工具调用
+// 接着用ToolCall在callLLM里把RawToolCall里的字段处理提取,把json变成JS 对象,用于后续的工具函数调用
 // 在我之前项目里,每个工具输入都结构化为了schema对象,这里没有那么做,这里定义工具的时候
 // 会把每个工具构造成一个AgentTool,这时候直接往schema字段传入类似于path: z.string().min(1).describe("文件相对路径")
 // 然后每个对象有一个run()回调方法,里面就是工具逻辑
@@ -32,6 +32,13 @@ export type ChatMessage =
 
 /** 单次调用的 Token 消耗账单（对应 c01 Usage） */
 export interface Usage {
+  // - input：输入给模型的 Token 数量。
+  // - System Prompt
+  // - 用户的问题
+  // - 历史对话
+  // - 工具描述（Tool Definitions）
+
+  // - output：模型生成回复的 Token 数量。
   input: number;
   output: number;
 }

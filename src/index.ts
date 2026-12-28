@@ -103,11 +103,12 @@ async function degradeGracefully(
  * 核心原生 Agent 主循环（for(;;) 6 步架构）
  */
 export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResult> {
-  const limits: Limits = { ...DEFAULT_LIMITS, ...opts.limits };
+  const limits: Limits = { ...DEFAULT_LIMITS, ...opts.limits };// 后面的对象属性会覆盖前面的同名属性。
   const tools = opts.tools ?? ALL_TOOLS;
   const registry = Object.fromEntries(tools.map((t) => [t.name, t]));
   const sandbox: SandboxMode = opts.sandbox ?? "workspace-write";
   const grants = opts.grants ?? new SessionGrantStore();
+  // 这个队列中的消息只允许有两种结构：steer 和 cancel
   const inbox = opts.inbox ?? new MessageQueue<InboundMessage>();
   const budget = new Budget(limits);
   const repeatDetector = new RepeatDetector();
@@ -116,14 +117,14 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
   rolling.push({ role: "user", content: opts.goal });
 
   const actionLog: string[] = [];
-  const deadEnds: string[] = [];
+  const deadEnds: string[] = [];// 记录 Agent 尝试过但失败、无法继续推进的方案。
   let totalToolCalls = 0;
   let warned70Percent = false;
   // c28 完工验绿门禁状态：记录最后一次改文件后是否跑过命令核验
   let dirtySinceLastCommand = false;
 
   const finish = (ok: boolean, partial: boolean, answer: string): RunAgentResult => {
-    budget.stop();
+    budget.stop(); // 删计时器
     return {
       ok,
       partial,
@@ -138,16 +139,30 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
   try {
     for (;;) {
       // ============ 第 0 步（c25）：调大模型前先非阻塞掏空收件箱里的用户插话 / 取消信号 ============
+      // - for...of：遍历值（Value）。
+      // - for...in：遍历键（Key）。
       for (const msg of inbox.drain()) {
         if (msg.kind === "cancel") {
           budget.cancel();
         } else {
+          // TODO 1：Agent 执行 LLM 请求或工具调用期间，
+          // 当前主循环不会主动消费 inbox，需要设计中途消息处理机制。
+
+          // TODO 2：当前用户取消操作只是向 inbox 发送 cancel 消息，
+          // Agent 必须等到下一个 drain 检查点才能调用 budget.cancel()。
+          // 应增加直接触发 AbortController 的取消通道，
+          // 以便及时中断支持 AbortSignal 的异步操作。
           rolling.push({ role: "user", content: `[用户中途补充指令]: ${msg.text}` });
+          // onEvent是个函数对象,调用runAgentLoop时由外部传入回调函数,我们这里只给他参数
+          // ?. 叫 可选链（Optional Chaining），而 ?.() 是它用于函数调用的形式，也叫可选调用。
+          // 回调函数是个printEvent打印
           opts.onEvent?.({ type: "steered", text: msg.text });
         }
       }
 
       // ============ 第 1 步（GUARD 1）：前置预算检查 + 70% 临期提醒 + 上下文自动压缩 ============
+      // 检查的是截至当前这一刻，Agent 已经累计消耗的 input 和 output Token
+      // 因为所谓的max_token是人为定的,不是实际容量,我想加多少加多少
       const stopCause = budget.exceeded();
       if (stopCause) {
         const report = await degradeGracefully(stopCause, SYSTEM_PROMPT, rolling, budget, opts.onEvent);
@@ -191,6 +206,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       });
 
       // ============ 第 3 步（GUARD 2）：防 max_tokens 超长半截话 ============
+      // 这个是官方自己判断给我们finish_reason的
       if (reply.stopReason === "max_tokens" && reply.toolCalls.length === 0) {
         rolling.push({ role: "user", content: "你刚才的回复因长度上限被截断了，请紧接着断开处继续输出。" });
         continue;
@@ -356,6 +372,7 @@ async function runDemo(workingDir: string): Promise<void> {
 }
 
 async function runInteractiveCLI(workingDir: string): Promise<void> {
+  // 创建一个命令行交互接口，让程序能够读取用户在终端输入的内容，并向终端输出提示
   const rl = readline.createInterface({ input, output });
   const grants = new SessionGrantStore();
   let sandbox: SandboxMode = "workspace-write";
@@ -366,8 +383,12 @@ async function runInteractiveCLI(workingDir: string): Promise<void> {
   console.log(`   工作区: ${workingDir} | 沙箱模式: ${sandbox}`);
   console.log("   快捷命令: /readonly 切只读 | /write 切读写 | /clear 清空会话 | exit 退出");
   console.log("==================================================================\n");
-
+  // 这个方法执行时机时 runAllTools的executeSingleTool方法
+  // 里面checkApprovalPolicy会根据当前沙箱模式构造decision,以及查看本次工具有没有通行证grant,
+  // decision里由初步算法审批构造decision.kind,以及reason,kind为ask的交给askApproval人工审批
+  // 用户输入a,就把当前工具放入grantStore里,本次会话一直允许
   const askApproval: ApprovalHandler = async (toolName, reason, grantStore) => {
+    // rl.question()：向终端显示提示，并等待用户输入。
     const ans = (await rl.question(`│ 🔐 [HITL 审批] ${reason}\n│    允许执行吗？(y=本次允许 / a=本会话总是允许 / n=拒绝): `))
       .trim()
       .toLowerCase();

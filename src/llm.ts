@@ -118,7 +118,7 @@ export async function callLLM(messages: ChatMessage[], opts: CallLLMOptions = {}
 
   const maxAttempts = 4;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const started = Date.now();
+    const started = Date.now();// 计时
     const res = await undiciFetch(endpoint, {
       method: "POST",
       headers: {
@@ -127,6 +127,11 @@ export async function callLLM(messages: ChatMessage[], opts: CallLLMOptions = {}
       },
       body: JSON.stringify(body),
       signal: opts.signal,
+      // 让这次 fetch 请求走你本机的代理。
+      // 代理?
+      // 第一棒（Node 代码 → 你电脑后台的梯子软件）：你在电脑上开的梯子（比如 Clash）其实在你的本机开了一个小窗口 127.0.0.1:7892。配了 ProxyAgent("http://127.0.0.1:7892") 后，你的代码不再直接联系谷歌，而是把请求塞给本机 7892 端口的梯子软件；
+      // 第二棒（梯子软件 → 海外服务器 → 谷歌）：梯子软件把你的请求加密发给香港/新加坡的代理服务器，由那台海外服务器用它的 IP 替你去问谷歌 Gemini，拿到答案后再原路传回给你！
+      // 这里是因为我的node.js无法直接访问gemini_api,所以走代理
       dispatcher: getProxyDispatcher(),
     });
 
@@ -138,10 +143,35 @@ export async function callLLM(messages: ChatMessage[], opts: CallLLMOptions = {}
       // 针对免费层 429 速率限制给足冷却窗口
       const waitMs = res.status === 429 ? Math.max(15_000, backoffMs(attempt, 5_000, 35_000)) : backoffMs(attempt);
       console.log(`  ⏳ [LLM ${res.status}] 触发限流/繁忙，等待 ${(waitMs / 1000).toFixed(1)}s 后自动重试 (${attempt}/${maxAttempts - 1})...`);
-      await sleep(waitMs, opts.signal);
+      await sleep(waitMs, opts.signal); // 等待重试
       continue;
     }
-
+    // as any：TypeScript 类型断言，告诉编译器暂时不检查 data 的具体结构。
+    // {
+    //   "id": "chatcmpl-123456",
+    //   "object": "chat.completion",
+    //   "created": 1766900000,
+    //   "model": "gpt-4.1",
+    //   "choices": [
+    //     {
+    //       "index": 0,
+    //       "message": {
+    //         "role": "assistant",
+    //         "content": "你好！有什么可以帮助你的？",
+    //         "refusal": null,
+    //         "annotations": []
+    //       },
+    //       "logprobs": null,
+    //       "finish_reason": "stop"
+    //     }
+    //   ],
+    //   "usage": {
+    //     "prompt_tokens": 20,
+    //     "completion_tokens": 12,
+    //     "total_tokens": 32
+    //   }
+    // }
+    // res.json() 已经把 JSON 解析成了 JavaScript 对象。
     const data = (await res.json()) as any;
     const choice = data.choices?.[0];
     if (!choice) throw new Error(`LLM 返回异常空响应: ${JSON.stringify(data).slice(0, 200)}`);
@@ -150,6 +180,7 @@ export async function callLLM(messages: ChatMessage[], opts: CallLLMOptions = {}
     const toolCalls: ToolCall[] = rawCalls.map((tc) => {
       let parsedArgs: unknown = {};
       try {
+        // arguments字符串JSON转化为js对象parsedArgs
         parsedArgs = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
       } catch {
         parsedArgs = { __raw_invalid_json: tc.function.arguments };
@@ -161,7 +192,12 @@ export async function callLLM(messages: ChatMessage[], opts: CallLLMOptions = {}
         raw: tc, // 原样保留整个 raw 对象（含 Gemini 3+ extra_content.google.thought_signature）
       };
     });
-
+    // 如果 choice.finish_reason 是 null 或 undefined，就使用 "stop"；否则使用它本身的值。
+    // finishReason：大模型 API 官方原始返回的结束原因。
+    //  stop	正常结束	模型完成回答
+    //  length	达到 Token 长度限制	输出被截断
+    //  tool_calls	请求调用工具	模型想调用 function/tool
+    // stopReason：你的程序对结束原因进行归一化之后，得到的内部状态。
     const finishReason: string = choice.finish_reason ?? "stop";
     const stopReason: StopReason =
       toolCalls.length > 0 || finishReason === "tool_calls"
