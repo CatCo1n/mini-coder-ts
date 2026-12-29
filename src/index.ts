@@ -113,6 +113,15 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
   const budget = new Budget(limits);
   const repeatDetector = new RepeatDetector();
 
+  // 即时取消直通通道（解决 TODO 2）：只要外部往 inbox 塞入 cancel，同一毫秒立刻拉响 budget.cancel()，
+  // 直接掐断正在半空中等待的 fetch 网络请求或子进程，不必傻等下一轮循环开头的 drain()！
+  // onEnqueue里面的lambda就是监听器本身,返回取消订阅函数unsubscribeInbox
+  const unsubscribeInbox = inbox.onEnqueue((msg) => {
+    if (msg.kind === "cancel") {
+      budget.cancel();
+    }
+  });
+
   let rolling: ChatMessage[] = opts.history ? [...opts.history] : [];
   rolling.push({ role: "user", content: opts.goal });
 
@@ -124,6 +133,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
   let dirtySinceLastCommand = false;
 
   const finish = (ok: boolean, partial: boolean, answer: string): RunAgentResult => {
+    unsubscribeInbox(); // 解除订阅防内存泄漏
     budget.stop(); // 删计时器
     return {
       ok,
@@ -276,6 +286,7 @@ export async function runAgentLoop(opts: RunAgentOptions): Promise<RunAgentResul
       }
     }
   } catch (err) {
+    unsubscribeInbox();
     budget.stop();
     if (budget.signal.aborted) {
       const report = await degradeGracefully("cancelled", SYSTEM_PROMPT, rolling, budget, opts.onEvent);
@@ -382,21 +393,28 @@ async function runInteractiveCLI(workingDir: string): Promise<void> {
   console.log("🤖 Mini-Coder-TS 交互式原生 Coding Agent");
   console.log(`   工作区: ${workingDir} | 沙箱模式: ${sandbox}`);
   console.log("   快捷命令: /readonly 切只读 | /write 切读写 | /clear 清空会话 | exit 退出");
+  console.log("   运行中途: 直接打字回车=插话转向(steer) | 输入 /cancel 或按 Ctrl+C=立即取消并生成交接报告");
   console.log("==================================================================\n");
-  // 这个方法执行时机时 runAllTools的executeSingleTool方法
+  // 这个方法执行时机是 runAllTools的executeSingleTool方法
   // 里面checkApprovalPolicy会根据当前沙箱模式构造decision,以及查看本次工具有没有通行证grant,
-  // decision里由初步算法审批构造decision.kind,以及reason,kind为ask的交给askApproval人工审批
+  // decision里进行初步算法审批构造decision.kind,以及reason,kind为ask的交给askApproval人工审批
   // 用户输入a,就把当前工具放入grantStore里,本次会话一直允许
+  let waitingApproval = false;
   const askApproval: ApprovalHandler = async (toolName, reason, grantStore) => {
-    // rl.question()：向终端显示提示，并等待用户输入。
-    const ans = (await rl.question(`│ 🔐 [HITL 审批] ${reason}\n│    允许执行吗？(y=本次允许 / a=本会话总是允许 / n=拒绝): `))
-      .trim()
-      .toLowerCase();
-    if (ans === "a") {
-      grantStore.grantForSession(toolName);
-      return true;
+    waitingApproval = true;
+    try {
+      // rl.question()：向终端显示提示，并等待用户输入。
+      const ans = (await rl.question(`│ 🔐 [HITL 审批] ${reason}\n│    允许执行吗？(y=本次允许 / a=本会话总是允许 / n=拒绝): `))
+        .trim()
+        .toLowerCase();
+      if (ans === "a") {
+        grantStore.grantForSession(toolName);
+        return true;
+      }
+      return ans === "y" || ans === "yes";
+    } finally {
+      waitingApproval = false;
     }
-    return ans === "y" || ans === "yes";
   };
 
   try {
@@ -420,17 +438,47 @@ async function runInteractiveCLI(workingDir: string): Promise<void> {
         continue;
       }
 
-      const res = await runAgentLoop({
-        goal: line,
-        workingDir,
-        sandbox,
-        history,
-        grants,
-        onAskApproval: askApproval,
-        onEvent: printEvent,
-      });
-      history = res.history;
-      console.log(`📊 [本轮耗时步数=${res.steps}, 工具=${res.toolCalls}, Token=${res.usage.input + res.usage.output}]\n`);
+      // 在 Agent 跑工具/等大模型期间挂上终端监听，随时接住用户的中途插话与即时取消
+      const inbox = new MessageQueue<InboundMessage>();
+      const onMidRunLine = (raw: string) => {
+        if (waitingApproval) return; // 正在等 y/a/n 审批时不抢输入
+        const text = raw.trim();
+        if (!text) return;
+        if (text === "/cancel") {
+          console.log("│ 🛑 [收到 /cancel] 立即拉响 AbortSignal 中断当前操作...");
+          // 这里调用enqueue就会调用上面定义的监听器函数里面执行budget.cancel(),接着里面拉警报signal,抛异常
+          // 被runAgentLoop捕获,catch里面调用finish,里面调用onEnqueue得回调取消订阅函数,删除计时器,准备结束
+          inbox.enqueue({ kind: "cancel" });
+        } else {
+          console.log(`│ 📥 [已入队中途插话] "${text}"（将在当前步骤结束后注入模型）`);
+          inbox.enqueue({ kind: "steer", text });
+        }
+      };
+      const onSigInt = () => {
+        console.log("\n│ 🛑 [收到 Ctrl+C] 立即拉响 AbortSignal 中断当前操作...");
+        inbox.enqueue({ kind: "cancel" });
+      };
+      // "line" 事件：只要用户在终端敲了一行字并按下回车键，rl 就会自动触发一次 "line" 事件
+      rl.on("line", onMidRunLine);
+      // SIG（Signal 信号）+ INT（Interrupt 中断），就是你在终端里按下 Ctrl + C 时，操作系统发给程序的标准中断信号。
+      rl.on("SIGINT", onSigInt);
+      try {
+        const res = await runAgentLoop({
+          goal: line,
+          workingDir,
+          sandbox,
+          history,
+          inbox,
+          grants,
+          onAskApproval: askApproval,
+          onEvent: printEvent,
+        });
+        history = res.history;
+        console.log(`📊 [本轮耗时步数=${res.steps}, 工具=${res.toolCalls}, Token=${res.usage.input + res.usage.output}]\n`);
+      } finally {
+        rl.off("line", onMidRunLine);
+        rl.off("SIGINT", onSigInt);
+      }
     }
   } finally {
     rl.close();

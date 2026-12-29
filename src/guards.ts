@@ -223,10 +223,47 @@ export function compactHistory(
  * ================================================================== */
 export class MessageQueue<T> {
   private buffer: T[] = [];
+  private listeners = new Set<(item: T) => void>();
+
+  /** 订阅入队事件（用于在收到 cancel 时毫秒级直通触发 budget.cancel()，返回取消订阅函数） */
+  // 取消流程:
+  // Agent 正卡在 await callLLM(...) 或 await run_command("跑20秒命令") 里
+  //    │
+  //    ▼ 你此刻按 Ctrl+C（或敲 /cancel 回车）
+  // 1. onSigInt / onMidRunLine 立刻调用 inbox.enqueue({ kind: "cancel" })
+  //    │
+  //    ▼ enqueue() 肚子里的第 239 行【不等任何人来 drain】，当场同步执行所有监听器：
+  // 2. 立刻触发 index.ts 第 118 行注册的 onEnqueue 回调：if (msg.kind === "cancel") budget.cancel()
+  //    │
+  //    ▼ budget.cancel() 当场按下 this.ctrl.abort()
+  // 3. budget.signal 同一毫秒拉响警报！
+  //    ├── 如果正卡在 callLLM 的 fetch -> 当场断网抛 AbortError！
+  //    └── 如果正卡在 run_command 的 exec -> Node 当场强杀子进程，tools.ts 第 298 行直接 throw！
+  //    │
+  //    ▼ 异常直接把当前这一轮炸穿，根本不会跑到下一轮 drain()！
+  // 4. 瞬间跳进 index.ts 第 287 行 catch (err) -> 调 degradeGracefully() 和 finish()取消订阅,删除计时器以及输出交接报告结束！
+  // steer流程:
+  // Agent 正卡在 await callLLM(...) 或 await run_command("跑20秒命令") 里
+  //    │
+  //    ▼ 你此刻输入消息按下回车
+  // 1. onSigInt / onMidRunLine 立刻调用 inbox.enqueue({ kind: "steer" })
+  //    │
+  //    ▼ 当场同步执行所有监听器,但是监听器里没有steer分支,也就是说只是往队列里塞了{ kind: "steer" }消息而已
+  // 2. 下一轮agentloop里,往rolling塞入{ role: "user", content: `[用户中途补充指令]: ${msg.text}` }
+  // 大模型继续执行,直到没有工具调用循环结束
+  onEnqueue(listener: (item: T) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
 
   enqueue(item: T): void {
-    // 它只是往数组里添加元素，不需要等待消费者。
+    // 它只是往数组里添加元素，不需要等待消费者；同时立即通知实时监听器（如即时取消通道）。
     this.buffer.push(item);
+    for (const listener of this.listeners) {
+      listener(item);
+    }
   }
 
   /** 非阻塞：一把掏出当前排队的所有中途插话或取消信号 */

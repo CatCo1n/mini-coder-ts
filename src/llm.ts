@@ -180,7 +180,8 @@ export async function callLLM(messages: ChatMessage[], opts: CallLLMOptions = {}
     const toolCalls: ToolCall[] = rawCalls.map((tc) => {
       let parsedArgs: unknown = {};
       try {
-        // arguments字符串JSON转化为js对象parsedArgs
+        // arguments字符串JSON转化为js对象parsedArgs,还没进行schema校验
+        // 对rawCalls的schema校验在executeSingleTool()
         parsedArgs = tc.function.arguments ? JSON.parse(tc.function.arguments) : {};
       } catch {
         parsedArgs = { __raw_invalid_json: tc.function.arguments };
